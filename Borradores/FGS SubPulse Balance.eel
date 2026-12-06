@@ -1,0 +1,393 @@
+desc: FGS SubPulse Balance
+
+slider1:-6<-60,12,1>Sub 10-36Hz (dB)
+slider2:-6<-60,12,1>Thump 36-72Hz (dB)
+slider3:-9<-60,12,1>Punch 72-114Hz (dB)
+slider4:0<-24,12,0.5>Subs Master (dB)
+slider5:30<0,100,1>Attack Punch (%)
+slider6:140<20,600,10>Decay (ms)
+slider7:25<0,100,1>Harmonics Drive (%)
+slider8:20<-100,100,5>Color Sym Asym (%)
+slider9:350<120,1200,10>Harmonics LPF (Hz)
+slider10:0<-24,6,0.5>Original Level (dB)
+
+@init
+slider1 = -6;
+slider2 = -6;
+slider3 = -9;
+slider4 = 0.00;
+slider5 = 30;
+slider6 = 140;
+slider7 = 25;
+slider8 = 20;
+slider9 = 350;
+slider10 = 0.00;
+
+function db2lin(db) local(res) (
+  db <= -59.5 ? (
+    res = 0.0;
+  ) : (
+    res = exp(db * 0.11512925465);
+  );
+  res;
+);
+
+function r_tanh(x) local(ax x2 y) (
+  ax = abs(x);
+  ax >= 3.0 ? (
+    y = 1.0;
+    x < 0.0 ? y = -1.0;
+  ) : (
+    x2 = x * x;
+    y = x * (27.0 + x2) / (27.0 + 9.0 * x2);
+  );
+  y;
+);
+
+function dc_init(fc sr_v) instance(r x1 y1) (
+  r = exp(-2.0 * $pi * fc / sr_v);
+  x1 = 0.0;
+  y1 = 0.0;
+);
+
+function dc_proc(x) instance(r x1 y1) local(y) (
+  y = x - x1 + r * y1;
+  abs(y) < 0.000000000001 ? y = 0.0;
+  x1 = x;
+  y1 = y;
+  y;
+);
+
+function svf_lp_init(fc sr_v) instance(a1 a2 a3 ic1 ic2) local(fc_c g) (
+  fc_c = min(fc, 0.45 * sr_v);
+  g = tan($pi * fc_c / sr_v);
+  a1 = 1.0 / (1.0 + g * (g + 1.41421356));
+  a2 = g * a1;
+  a3 = g * a2;
+  ic1 = 0.0;
+  ic2 = 0.0;
+);
+
+function svf_lp_proc(x) instance(a1 a2 a3 ic1 ic2) local(v1 v2 v3) (
+  v3 = x - ic2;
+  v1 = a1 * ic1 + a2 * v3;
+  v2 = ic2 + a2 * ic1 + a3 * v3;
+  ic1 = 2.0 * v1 - ic1;
+  ic2 = 2.0 * v2 - ic2;
+  abs(ic1) < 0.000000000001 ? ic1 = 0.0;
+  abs(ic2) < 0.000000000001 ? ic2 = 0.0;
+  v2;
+);
+
+// Hilbert IIR en Forma Directa II Transpuesta (mitad de estados en RAM)
+function hilb_init() instance(
+  a1_1 a2_1 a1_2 a2_2 a1_3 a2_3 a1_4 a2_4 z1
+  b1_1 b2_1 b1_2 b2_2 b1_3 b2_3 b1_4 b2_4
+  outI outQ
+) (
+  a1_1=0; a2_1=0; a1_2=0; a2_2=0;
+  a1_3=0; a2_3=0; a1_4=0; a2_4=0;
+  z1 = 0.0;
+
+  b1_1=0; b2_1=0; b1_2=0; b2_2=0;
+  b1_3=0; b2_3=0; b1_4=0; b2_4=0;
+  outI = 0.0;
+  outQ = 0.0;
+);
+
+function hilb_proc(x) instance(
+  a1_1 a2_1 a1_2 a2_2 a1_3 a2_3 a1_4 a2_4 z1
+  b1_1 b2_1 b1_2 b2_2 b1_3 b2_3 b1_4 b2_4
+  outI outQ
+) local(t y) (
+  y = 0.16177742 * x + b1_1; b1_1 = b2_1; b2_1 = 0.16177742 * y - x; t = y;
+  y = 0.73306690 * t + b1_2; b1_2 = b2_2; b2_2 = 0.73306690 * y - t; t = y;
+  y = 0.94536302 * t + b1_3; b1_3 = b2_3; b2_3 = 0.94536302 * y - t; t = y;
+  y = 0.99060051 * t + b1_4; b1_4 = b2_4; b2_4 = 0.99060051 * y - t;
+  abs(y) < 0.000000000001 ? y = 0.0;
+  outI = y;
+
+  y = 0.47944112 * x + a1_1; a1_1 = a2_1; a2_1 = 0.47944112 * y - x; t = y;
+  y = 0.87624359 * t + a1_2; a1_2 = a2_2; a2_2 = 0.87624359 * y - t; t = y;
+  y = 0.97660297 * t + a1_3; a1_3 = a2_3; a2_3 = 0.97660297 * y - t; t = y;
+  y = 0.99749940 * t + a1_4; a1_4 = a2_4; a2_4 = 0.99749940 * y - t;
+  abs(y) < 0.000000000001 ? y = 0.0;
+  outQ = z1;
+  z1 = y;
+);
+
+// Pasabanda I/Q de 12 dB/oct por flanco con Q=0.85 (compacto en RAM y CPU)
+function bp2_iq_init(f_lo f_hi sr_a) instance(
+  ha1 ha2 ha3 la1 la2 la3
+  ihc1 ihc2 ilc1 ilc2 qhc1 qhc2 qlc1 qlc2
+  oI oQ
+) local(gh gl k) (
+  k = 1.17647059;
+  gh = tan($pi * f_lo / sr_a);
+  ha1 = 1.0 / (1.0 + gh * (gh + k));
+  ha2 = gh * ha1;
+  ha3 = gh * ha2;
+
+  gl = tan($pi * f_hi / sr_a);
+  la1 = 1.0 / (1.0 + gl * (gl + k));
+  la2 = gl * la1;
+  la3 = gl * la2;
+
+  ihc1=0; ihc2=0; ilc1=0; ilc2=0;
+  qhc1=0; qhc2=0; qlc1=0; qlc2=0;
+  oI = 0.0;
+  oQ = 0.0;
+);
+
+function bp2_iq_proc(xI xQ) instance(
+  ha1 ha2 ha3 la1 la2 la3
+  ihc1 ihc2 ilc1 ilc2 qhc1 qhc2 qlc1 qlc2
+  oI oQ
+) local(v1 v2 v3 y) (
+  v3 = xI - ihc2;
+  v1 = ha1 * ihc1 + ha2 * v3;
+  v2 = ihc2 + ha2 * ihc1 + ha3 * v3;
+  ihc1 = 2.0 * v1 - ihc1;
+  ihc2 = 2.0 * v2 - ihc2;
+  y = xI - 1.17647059 * v1 - v2;
+
+  v3 = y - ilc2;
+  v1 = la1 * ilc1 + la2 * v3;
+  v2 = ilc2 + la2 * ilc1 + la3 * v3;
+  ilc1 = 2.0 * v1 - ilc1;
+  ilc2 = 2.0 * v2 - ilc2;
+  abs(v2) < 0.000000000001 ? v2 = 0.0;
+  oI = v2;
+
+  v3 = xQ - qhc2;
+  v1 = ha1 * qhc1 + ha2 * v3;
+  v2 = qhc2 + ha2 * qhc1 + ha3 * v3;
+  qhc1 = 2.0 * v1 - qhc1;
+  qhc2 = 2.0 * v2 - qhc2;
+  y = xQ - 1.17647059 * v1 - v2;
+
+  v3 = y - qlc2;
+  v1 = la1 * qlc1 + la2 * v3;
+  v2 = qlc2 + la2 * qlc1 + la3 * v3;
+  qlc1 = 2.0 * v1 - qlc1;
+  qlc2 = 2.0 * v2 - qlc2;
+  abs(v2) < 0.000000000001 ? v2 = 0.0;
+  oQ = v2;
+);
+
+// Seguidor tonal compacto (constantes temporales globales compartidas)
+function band_init(f_lo f_hi sr_a) instance(
+  w_min w_max w_track prevI prevQ psi w_sub c s dc ds active
+  env env_slow env_tgt env_cur
+) (
+  w_min = 2.0 * $pi * f_lo / sr_a;
+  w_max = 2.0 * $pi * f_hi / sr_a;
+  w_track = 0.5 * (w_min + w_max);
+
+  prevI = 0.0;
+  prevQ = 0.0;
+  psi = 0.0;
+  w_sub = 0.16666667 * w_track;
+  c = 1.0;
+  s = 0.0;
+  dc = 1.0;
+  ds = 0.0;
+  active = 0;
+
+  env = 0.0;
+  env_slow = 0.0;
+  env_tgt = 0.0;
+  env_cur = 0.0;
+);
+
+function band_tick(bI bQ) instance(
+  w_min w_max w_track prevI prevQ psi w_sub c s dc ds active
+  env env_slow env_tgt env_cur
+) local(amp re im w_raw c1 s1 c2 s2 invA err trans es dg) (
+  amp = sqrt(bI * bI + bQ * bQ);
+  re = bI * prevI + bQ * prevQ;
+  im = bQ * prevI - bI * prevQ;
+  prevI = bI;
+  prevQ = bQ;
+
+  amp > 0.0004 ? (
+    w_raw = atan2(im, re);
+    w_raw < w_min ? w_raw = w_min;
+    w_raw > w_max ? w_raw = w_max;
+    w_track += g_w_lp * (w_raw - w_track);
+
+    active == 0 ? (
+      psi = 0.5 * atan2(bQ, bI);
+      active = 1;
+    );
+
+    c1 = cos(psi);
+    s1 = sin(psi);
+    c2 = 2.0 * c1 * c1 - 1.0;
+    s2 = 2.0 * s1 * c1;
+    invA = 1.0 / (amp + 0.000000001);
+    err = (bQ * c2 - bI * s2) * invA;
+    psi += (0.22 * w_track) * err;
+  ) : (
+    active = 0;
+  );
+
+  amp > env ? (
+    env += g_env_atk * (amp - env);
+  ) : (
+    env += g_env_dec * (amp - env);
+  );
+  env_slow += g_slow_lp * (amp - env_slow);
+
+  abs(env) < 0.000000000001 ? env = 0.0;
+  abs(env_slow) < 0.000000000001 ? env_slow = 0.0;
+
+  trans = max(0.0, env - env_slow);
+  es = env + g_atk_boost * trans;
+
+  es > 0.00001 ? (
+    abs(g_dyn_exp - 1.0) > 0.01 ? (
+      dg = pow(es / 0.125, g_dyn_exp - 1.0);
+      dg > 4.0 ? dg = 4.0;
+      env_tgt = es * dg;
+    ) : (
+      env_tgt = es;
+    );
+  ) : (
+    env_tgt = 0.0;
+  );
+
+  w_sub = 0.16666667 * w_track;
+  dc = 1.0 - 0.5 * w_sub * w_sub;
+  ds = w_sub;
+
+  psi += w_sub;
+  psi > $pi ? psi -= 2.0 * $pi;
+  psi < -$pi ? psi += 2.0 * $pi;
+  c = cos(psi);
+  s = sin(psi);
+
+  env_cur += g_env_slew * (env_tgt - env_cur);
+  env_cur * c;
+);
+
+function band_step() instance(psi w_sub c s dc ds env_cur env_tgt) local(cn) (
+  psi += w_sub;
+  cn = c * dc - s * ds;
+  s = s * dc + c * ds;
+  c = cn;
+  env_cur += g_env_slew * (env_tgt - env_cur);
+  env_cur * c;
+);
+
+function soft_limit(x) local(ax y) (
+  ax = abs(x);
+  y = x;
+  ax > 0.90 ? (
+    ax >= 1.17 ? (
+      y = 0.99;
+    ) : (
+      y = 0.90 + 0.09 * r_tanh((ax - 0.90) / 0.09);
+    );
+    x < 0.0 ? y = -y;
+  );
+  y;
+);
+
+sr = srate > 8000 ? srate : 48000;
+sr_ana = sr / 3.0;
+decim = 0;
+
+// Constantes compartidas de seguidores y envolventes
+g_w_lp = 1.0 - exp(-1.0 / (0.012 * sr_ana));
+g_env_atk = 1.0 - exp(-1.0 / (0.003 * sr_ana));
+g_env_dec = 1.0 - exp(-1.0 / ((slider6 * 0.001) * sr_ana));
+g_slow_lp = 1.0 - exp(-1.0 / (0.120 * sr_ana));
+g_env_slew = 1.0 - exp(-1.0 / (0.002 * sr));
+g_atk_boost = slider5 * 0.02;
+g_dyn_exp = 0.90 + slider5 * 0.0025;
+
+aa_lpf.svf_lp_init(1600.0, sr);
+dc_sub.dc_init(8.0, sr);
+dc_h.dc_init(25.0, sr);
+
+hilb.hilb_init();
+
+bp_sub.bp2_iq_init(20.0, 72.0, sr_ana);
+bp_thm.bp2_iq_init(72.0, 144.0, sr_ana);
+bp_pnc.bp2_iq_init(144.0, 228.0, sr_ana);
+
+trk_sub.band_init(20.0, 72.0, sr_ana);
+trk_thm.band_init(72.0, 144.0, sr_ana);
+trk_pnc.band_init(144.0, 228.0, sr_ana);
+
+g_sub_m = db2lin(slider4);
+g_sub = g_sub_m * db2lin(slider1);
+g_thm = g_sub_m * db2lin(slider2);
+g_pnc = g_sub_m * db2lin(slider3);
+g_orig = db2lin(slider10);
+
+drv_send = slider7 * 0.01;
+drv_gain = 1.0 + 7.0 * drv_send;
+drv_scale = drv_send / sqrt(drv_gain);
+g_harm = drv_send * 0.45;
+
+asym_b = (slider8 * 0.01) * 0.65;
+asym_tb = r_tanh(asym_b);
+asym_norm = 1.0 / (1.0 - asym_tb * asym_tb);
+
+h_lpf.svf_lp_init(slider9, sr);
+
+@sample
+!(abs(spl0) < 1000000.0) ? ( spl0 = 0.0; );
+!(abs(spl1) < 1000000.0) ? ( spl1 = 0.0; );
+
+origL = spl0;
+origR = spl1;
+mono_raw = 0.5 * (origL + origR);
+
+mono_aa = aa_lpf.svf_lp_proc(mono_raw);
+
+decim == 0 ? (
+  hilb.hilb_proc(mono_aa);
+
+  g_sub > 0.0001 ? (
+    bp_sub.bp2_iq_proc(hilb.outI, hilb.outQ);
+    y_sub = trk_sub.band_tick(bp_sub.oI, bp_sub.oQ);
+  ) : (
+    y_sub = 0.0;
+  );
+
+  g_thm > 0.0001 ? (
+    bp_thm.bp2_iq_proc(hilb.outI, hilb.outQ);
+    y_thm = trk_thm.band_tick(bp_thm.oI, bp_thm.oQ);
+  ) : (
+    y_thm = 0.0;
+  );
+
+  g_pnc > 0.0001 ? (
+    bp_pnc.bp2_iq_proc(hilb.outI, hilb.outQ);
+    y_pnc = trk_pnc.band_tick(bp_pnc.oI, bp_pnc.oQ);
+  ) : (
+    y_pnc = 0.0;
+  );
+) : (
+  g_sub > 0.0001 ? ( y_sub = trk_sub.band_step(); ) : ( y_sub = 0.0; );
+  g_thm > 0.0001 ? ( y_thm = trk_thm.band_step(); ) : ( y_thm = 0.0; );
+  g_pnc > 0.0001 ? ( y_pnc = trk_pnc.band_step(); ) : ( y_pnc = 0.0; );
+);
+
+decim += 1;
+decim >= 3 ? decim = 0;
+
+sub_sum = dc_sub.dc_proc(g_sub * y_sub + g_thm * y_thm + g_pnc * y_pnc);
+
+drv_send > 0.001 ? (
+  sat_m = (r_tanh((mono_raw + sub_sum) * drv_gain + asym_b) - asym_tb) * asym_norm * drv_scale;
+  harm_m = g_harm * h_lpf.svf_lp_proc(dc_h.dc_proc(sat_m));
+) : (
+  harm_m = 0.0;
+);
+
+spl0 = soft_limit(g_orig * origL + sub_sum + harm_m);
+spl1 = soft_limit(g_orig * origR + sub_sum + harm_m);
