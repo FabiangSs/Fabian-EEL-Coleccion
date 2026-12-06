@@ -1,0 +1,266 @@
+desc: FGS AirSculpt Parallel  (Mid-RAM Pro)
+//tags: equalizer parallel mastering
+
+chMode:0<0,2,1{Stereo,Dual Mono,Mid/Side}>Channel Mode
+ffActive:1<0,1,1{Mute (Wet Only),Active (Parallel)}>Full Frequency (FF)
+osMode:1<0,1,1{Off (1x),Auto 2x (Polyphase)}>Oversampling (Silk/Shimmer)
+
+focusCurveA:1<0,3,1{Lift Tight (~800Hz),Lift Diffuse (~800Hz),Open Tight (~3kHz),Open Diffuse (~3kHz)}>Focus Curve (L / Mid)
+focusGainA:1.11<0,10,0.01>Focus Gain (L / Mid)
+clarityRespA:2<0,3,1{Presence (~4.5k),Sheen (~8.5k),Shimmer (~18.5k),Silk (~36k)}>Clarity Curve (L / Mid)
+clarityGainA:7.29<0,10,0.01>Clarity Gain (L / Mid)
+
+focusCurveB:1<0,3,1{Lift Tight (~800Hz),Lift Diffuse (~800Hz),Open Tight (~3kHz),Open Diffuse (~3kHz)}>Focus Curve (R / Side)
+focusGainB:5.01<0,10,0.01>Focus Gain (R / Side)
+clarityRespB:2<0,3,1{Presence (~4.5k),Sheen (~8.5k),Shimmer (~18.5k),Silk (~36k)}>Clarity Curve (R / Side)
+clarityGainB:3.25<0,10,0.01>Clarity Gain (R / Side)
+
+outTrim:0<-12,6,0.1>Output Trim (dB)
+
+@init
+// --- OBLIGATORIO EN ROOTLESSJAMESDSP ---
+chMode = 2;
+ffActive = 1;
+osMode = 1;
+
+focusCurveA = 3;
+focusGainA = 1.76;
+clarityRespA = 2;
+clarityGainA = 8.38;
+
+focusCurveB = 0;
+focusGainB = 4.94;
+clarityRespB = 3;
+clarityGainB = 6.94;
+
+outTrim = 0;
+
+// --- FUNCIONES DSP (ESTADO COMPACTO) ---
+
+// Allpass 1er orden (coeficiente compartido externamente -> ahorra RAM)
+function ap_rst() instance(z) ( this.z = 0; );
+
+function ap(x, c) instance(z) local(y) (
+  y = c * x + this.z;
+  this.z = x - c * y;
+  abs(this.z) < 1e-20 ? ( this.z = 0; );
+  y;
+);
+
+// SVF 2º orden TPT (solo 2 estados por filtro; coeficientes compartidos en escalares)
+function svf_rst() instance(s1 s2) ( this.s1 = 0; this.s2 = 0; );
+
+function svf_hp(x, a1, a2, a3, k) instance(s1 s2) local(v1 v2 v3) (
+  v3 = x - this.s2;
+  v1 = a1 * this.s1 + a2 * v3;
+  v2 = this.s2 + a2 * this.s1 + a3 * v3;
+  this.s1 = 2.0 * v1 - this.s1;
+  this.s2 = 2.0 * v2 - this.s2;
+  abs(this.s1) < 1e-20 ? ( this.s1 = 0; );
+  abs(this.s2) < 1e-20 ? ( this.s2 = 0; );
+  x - k * v1 - v2;
+);
+
+// Pasa-bajos 1er orden TPT (6 dB/oct para caída musical en Tight; solo 1 estado)
+function lp1_rst() instance(s) ( this.s = 0; );
+
+function lp1(x, g1) instance(s) local(v y) (
+  v = (x - this.s) * g1;
+  y = v + this.s;
+  this.s = y + v;
+  abs(this.s) < 1e-20 ? ( this.s = 0; );
+  y;
+);
+
+function map_gain(knob) local(t) (
+  t = min(max(knob, 0.0), 10.0) * 0.1;
+  (t <= 0.0) ? 0.0 : (0.35 * t + 1.65 * t * t);
+);
+
+// Guardia suave C1 solo por encima de -0.91 dBFS (lineal por debajo)
+function soft_guard(x) local(ax d y) (
+  ax = abs(x);
+  (ax > 0.90) ? (
+    d = (ax - 0.90) * 10.0;
+    y = 0.90 + 0.10 * (d / (1.0 + d));
+    (x < 0.0) ? -y : y;
+  ) : x;
+);
+
+// --- RESET DE ESTADOS ---
+ua0.ap_rst(); ua1.ap_rst(); ua2.ap_rst(); ua3.ap_rst();
+da0.ap_rst(); da1.ap_rst(); da2.ap_rst(); da3.ap_rst();
+ub0.ap_rst(); ub1.ap_rst(); ub2.ap_rst(); ub3.ap_rst();
+db0.ap_rst(); db1.ap_rst(); db2.ap_rst(); db3.ap_rst();
+dpa = 0; dpb = 0;
+
+fa.svf_rst(); ca.svf_rst(); la.lp1_rst();
+fb.svf_rst(); cb.svf_rst(); lb.lp1_rst();
+
+// --- SOBREMUESTREO 2X POLIFÁSICO ---
+osOn = (osMode >= 0.5) ? (srate < 80000 ? 1 : 0) : 0;
+fsP = osOn ? (srate * 2.0) : srate;
+
+hb0 = 0.041893992;
+hb1 = 0.168903482;
+hb2 = 0.390560773;
+hb3 = 0.743895748;
+
+// --- ENLACE STEREO VS DUAL MONO / M-S ---
+eff_focCurveB = (chMode == 0) ? focusCurveA  : focusCurveB;
+eff_focGainB  = (chMode == 0) ? focusGainA   : focusGainB;
+eff_claRespB  = (chMode == 0) ? clarityRespA : clarityRespB;
+eff_claGainB  = (chMode == 0) ? clarityGainA : clarityGainB;
+
+// --- MOTOR FOCUS CANAL A (L / Mid) ---
+focTightA = (focusCurveA < 0.5) ? 1 : (focusCurveA < 1.5 ? 0 : (focusCurveA < 2.5 ? 1 : 0));
+fcFA = min(max((focusCurveA < 1.5) ? 800.0 : 3000.0, 20.0), 0.45 * fsP);
+gTmp = tan($pi * fcFA / fsP);
+fkA = 1.0 / (focTightA ? 0.66 : 0.55);
+fa1 = 1.0 / (1.0 + gTmp * (gTmp + fkA));
+fa2 = gTmp * fa1;
+fa3 = gTmp * fa2;
+
+fcLA = min(max((focusCurveA < 1.5) ? 7200.0 : 10800.0, 20.0), 0.45 * fsP);
+gTmp = tan($pi * fcLA / fsP);
+lgA = gTmp / (1.0 + gTmp);
+gFocusA = map_gain(focusGainA);
+
+// --- MOTOR FOCUS CANAL B (R / Side) ---
+focTightB = (eff_focCurveB < 0.5) ? 1 : (eff_focCurveB < 1.5 ? 0 : (eff_focCurveB < 2.5 ? 1 : 0));
+fcFB = min(max((eff_focCurveB < 1.5) ? 800.0 : 3000.0, 20.0), 0.45 * fsP);
+gTmp = tan($pi * fcFB / fsP);
+fkB = 1.0 / (focTightB ? 0.66 : 0.55);
+fb1 = 1.0 / (1.0 + gTmp * (gTmp + fkB));
+fb2 = gTmp * fb1;
+fb3 = gTmp * fb2;
+
+fcLB = min(max((eff_focCurveB < 1.5) ? 7200.0 : 10800.0, 20.0), 0.45 * fsP);
+gTmp = tan($pi * fcLB / fsP);
+lgB = gTmp / (1.0 + gTmp);
+gFocusB = map_gain(eff_focGainB);
+
+// --- MOTOR CLARITY CANAL A (L / Mid) ---
+fcCA = (clarityRespA < 0.5) ? 4500.0 :
+       (clarityRespA < 1.5) ? 8500.0 :
+       (clarityRespA < 2.5) ? 18500.0 : 36000.0;
+fcCA = min(max(fcCA, 20.0), 0.45 * fsP);
+qCA  = (clarityRespA < 0.5) ? 0.68 :
+       (clarityRespA < 1.5) ? 0.64 :
+       (clarityRespA < 2.5) ? 0.56 : 0.52;
+gTmp = tan($pi * fcCA / fsP);
+ckA = 1.0 / qCA;
+ca1 = 1.0 / (1.0 + gTmp * (gTmp + ckA));
+ca2 = gTmp * ca1;
+ca3 = gTmp * ca2;
+gClarityA = map_gain(clarityGainA);
+
+// --- MOTOR CLARITY CANAL B (R / Side) ---
+fcCB = (eff_claRespB < 0.5) ? 4500.0 :
+       (eff_claRespB < 1.5) ? 8500.0 :
+       (eff_claRespB < 2.5) ? 18500.0 : 36000.0;
+fcCB = min(max(fcCB, 20.0), 0.45 * fsP);
+qCB  = (eff_claRespB < 0.5) ? 0.68 :
+       (eff_claRespB < 1.5) ? 0.64 :
+       (eff_claRespB < 2.5) ? 0.56 : 0.52;
+gTmp = tan($pi * fcCB / fsP);
+ckB = 1.0 / qCB;
+cb1 = 1.0 / (1.0 + gTmp * (gTmp + ckB));
+cb2 = gTmp * cb1;
+cb3 = gTmp * cb2;
+gClarityB = map_gain(eff_claGainB);
+
+outLin = exp(outTrim * 0.11512925465);
+
+@sample
+// 1. Guarda de entrada
+!(abs(spl0) < 1e6) ? ( spl0 = 0; );
+!(abs(spl1) < 1e6) ? ( spl1 = 0; );
+
+// 2. Configuración de canales (Stereo / Dual Mono / Mid-Side)
+(chMode == 2) ? (
+  inA = 0.5 * (spl0 + spl1); // Mid
+  inB = 0.5 * (spl0 - spl1); // Side
+) : (
+  inA = spl0;
+  inB = spl1;
+);
+
+// 3. Procesamiento paralelo (Splitter -> FF | Focus | Clarity -> Suma)
+osOn ? (
+  // --- CANAL A (2x Sobremuestreado) ---
+  a0 = ua2.ap(ua0.ap(inA, hb0), hb2);
+  a1 = ua3.ap(ua1.ap(inA, hb1), hb3);
+
+  sF = (gFocusA > 0) ? (
+    t = fa.svf_hp(a0, fa1, fa2, fa3, fkA);
+    focTightA ? ( t = la.lp1(t, lgA); );
+    gFocusA * t;
+  ) : 0.0;
+  sC = (gClarityA > 0) ? (gClarityA * ca.svf_hp(a0, ca1, ca2, ca3, ckA)) : 0.0;
+  sumA0 = (ffActive ? a0 : 0.0) + sF + sC;
+
+  sF = (gFocusA > 0) ? (
+    t = fa.svf_hp(a1, fa1, fa2, fa3, fkA);
+    focTightA ? ( t = la.lp1(t, lgA); );
+    gFocusA * t;
+  ) : 0.0;
+  sC = (gClarityA > 0) ? (gClarityA * ca.svf_hp(a1, ca1, ca2, ca3, ckA)) : 0.0;
+  sumA1 = (ffActive ? a1 : 0.0) + sF + sC;
+
+  outA = 0.5 * (da2.ap(da0.ap(sumA0, hb0), hb2) + da3.ap(da1.ap(dpa, hb1), hb3));
+  dpa = sumA1;
+
+  // --- CANAL B (2x Sobremuestreado) ---
+  b0 = ub2.ap(ub0.ap(inB, hb0), hb2);
+  b1 = ub3.ap(ub1.ap(inB, hb1), hb3);
+
+  sF = (gFocusB > 0) ? (
+    t = fb.svf_hp(b0, fb1, fb2, fb3, fkB);
+    focTightB ? ( t = lb.lp1(t, lgB); );
+    gFocusB * t;
+  ) : 0.0;
+  sC = (gClarityB > 0) ? (gClarityB * cb.svf_hp(b0, cb1, cb2, cb3, ckB)) : 0.0;
+  sumB0 = (ffActive ? b0 : 0.0) + sF + sC;
+
+  sF = (gFocusB > 0) ? (
+    t = fb.svf_hp(b1, fb1, fb2, fb3, fkB);
+    focTightB ? ( t = lb.lp1(t, lgB); );
+    gFocusB * t;
+  ) : 0.0;
+  sC = (gClarityB > 0) ? (gClarityB * cb.svf_hp(b1, cb1, cb2, cb3, ckB)) : 0.0;
+  sumB1 = (ffActive ? b1 : 0.0) + sF + sC;
+
+  outB = 0.5 * (db2.ap(db0.ap(sumB0, hb0), hb2) + db3.ap(db1.ap(dpb, hb1), hb3));
+  dpb = sumB1;
+
+) : (
+  // --- MODO NATIVO 1x ---
+  sF = (gFocusA > 0) ? (
+    t = fa.svf_hp(inA, fa1, fa2, fa3, fkA);
+    focTightA ? ( t = la.lp1(t, lgA); );
+    gFocusA * t;
+  ) : 0.0;
+  sC = (gClarityA > 0) ? (gClarityA * ca.svf_hp(inA, ca1, ca2, ca3, ckA)) : 0.0;
+  outA = (ffActive ? inA : 0.0) + sF + sC;
+
+  sF = (gFocusB > 0) ? (
+    t = fb.svf_hp(inB, fb1, fb2, fb3, fkB);
+    focTightB ? ( t = lb.lp1(t, lgB); );
+    gFocusB * t;
+  ) : 0.0;
+  sC = (gClarityB > 0) ? (gClarityB * cb.svf_hp(inB, cb1, cb2, cb3, ckB)) : 0.0;
+  outB = (ffActive ? inB : 0.0) + sF + sC;
+);
+
+// 4. Trim, decodificación M/S y protección transparente de picos
+outA *= outLin;
+outB *= outLin;
+
+(chMode == 2) ? (
+  spl0 = soft_guard(outA + outB);
+  spl1 = soft_guard(outA - outB);
+) : (
+  spl0 = soft_guard(outA);
+  spl1 = soft_guard(outB);
+);
