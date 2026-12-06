@@ -1,0 +1,282 @@
+desc: FGS AirSculpt Parallel 
+//tags: equalizer parallel mastering
+
+chMode:0<0,2,1{Stereo,Dual Mono,Mid/Side}>Channel Mode
+ffActive:1<0,1,1{Mute (Wet Only),Active (Parallel)}>Full Frequency (FF)
+osMode:1<0,1,1{Off (1x),Auto 2x (Polyphase)}>Oversampling (Silk/Shimmer)
+
+focusRespA:0<0,1,1{Lift (~800 Hz),Open (~3 kHz)}>Focus Response (L / Mid)
+focusShapeA:1<0,1,1{Tight,Diffuse}>Focus Shape (L / Mid)
+focusGainA:0<0,10,0.1>Focus Gain (L / Mid)
+clarityRespA:2<0,3,1{Presence (~4.5k),Sheen (~8.5k),Shimmer (~18.5k),Silk (~36k)}>Clarity Curve (L / Mid)
+clarityGainA:0<0,10,0.1>Clarity Gain (L / Mid)
+
+focusRespB:0<0,1,1{Lift (~800 Hz),Open (~3 kHz)}>Focus Response (R / Side)
+focusShapeB:1<0,1,1{Tight,Diffuse}>Focus Shape (R / Side)
+focusGainB:0<0,10,0.1>Focus Gain (R / Side)
+clarityRespB:2<0,3,1{Presence (~4.5k),Sheen (~8.5k),Shimmer (~18.5k),Silk (~36k)}>Clarity Curve (R / Side)
+clarityGainB:0<0,10,0.1>Clarity Gain (R / Side)
+
+outTrim:0<-12,6,0.1>Output Trim (dB)
+
+@init
+// --- OBLIGATORIO EN ROOTLESSJAMESDSP: Reasignar valores por defecto ---
+chMode = 2;
+ffActive = 1;
+osMode = 1;
+
+focusRespA = 0;
+focusShapeA = 0;
+focusGainA = 2.02;
+clarityRespA = 0;
+clarityGainA = 4.01;
+
+focusRespB = 0;
+focusShapeB = 1;
+focusGainB = 5.34;
+clarityRespB = 1;
+clarityGainB = 6.52;
+
+outTrim = -8.03;
+
+// --- FUNCIONES DSP ---
+
+// Allpass 1er orden (rama de filtro Half-Band Polifásico IIR)
+function ap1_init(coef) instance(c z) (
+  this.c = coef;
+  this.z = 0;
+);
+
+function ap1_proc(x) instance(c z) local(y) (
+  y = this.c * x + this.z;
+  this.z = x - this.c * y;
+  abs(this.z) < 1e-20 ? ( this.z = 0; );
+  y;
+);
+
+// Filtro SVF Topología Preservada (TPT / Cytomic)
+function svf_init(fc, q, fs) instance(a1 a2 a3 k ic1eq ic2eq) local(fcSafe g) (
+  fcSafe = min(fc, 0.45 * fs);
+  fcSafe = max(fcSafe, 20.0);
+  g = tan($pi * fcSafe / fs);
+  this.k = 1.0 / q;
+  this.a1 = 1.0 / (1.0 + g * (g + this.k));
+  this.a2 = g * this.a1;
+  this.a3 = g * this.a2;
+  this.ic1eq = 0;
+  this.ic2eq = 0;
+);
+
+// Salida Pasa-Altos (HPF) del SVF
+function svf_hp(x) instance(a1 a2 a3 k ic1eq ic2eq) local(v1 v2 v3) (
+  v3 = x - this.ic2eq;
+  v1 = this.a1 * this.ic1eq + this.a2 * v3;
+  v2 = this.ic2eq + this.a2 * this.ic1eq + this.a3 * v3;
+  this.ic1eq = 2.0 * v1 - this.ic1eq;
+  this.ic2eq = 2.0 * v2 - this.ic2eq;
+  abs(this.ic1eq) < 1e-20 ? ( this.ic1eq = 0; );
+  abs(this.ic2eq) < 1e-20 ? ( this.ic2eq = 0; );
+  x - this.k * v1 - v2;
+);
+
+// Salida Pasa-Bajos (LPF) del SVF (para caída superior en modo Tight)
+function svf_lp(x) instance(a1 a2 a3 k ic1eq ic2eq) local(v1 v2 v3) (
+  v3 = x - this.ic2eq;
+  v1 = this.a1 * this.ic1eq + this.a2 * v3;
+  v2 = this.ic2eq + this.a2 * this.ic1eq + this.a3 * v3;
+  this.ic1eq = 2.0 * v1 - this.ic1eq;
+  this.ic2eq = 2.0 * v2 - this.ic2eq;
+  abs(this.ic1eq) < 1e-20 ? ( this.ic1eq = 0; );
+  abs(this.ic2eq) < 1e-20 ? ( this.ic2eq = 0; );
+  v2;
+);
+
+// Mapeo musical de ganancia paralela (0..10 -> 0..2.0 lineal)
+function map_parallel_gain(knob) local(t) (
+  t = min(max(knob, 0.0), 10.0) * 0.1;
+  t <= 0.0 ? 0.0 : (0.35 * t + 1.65 * t * t);
+);
+
+// --- CONFIGURACIÓN DE SOBREMUESTREO Y FRECUENCIA EFECTIVA ---
+osActive = (osMode >= 0.5) ? (srate < 80000 ? 1 : 0) : 0;
+fs_proc = osActive ? (srate * 2.0) : srate;
+
+// Coeficientes Half-Band IIR Polifásico (9º orden elíptico: c0,c2 en rama par; c1,c3 en rama impar)
+c_hb0 = 0.041893992;
+c_hb1 = 0.168903482;
+c_hb2 = 0.390560773;
+c_hb3 = 0.743895748;
+
+// Inicializar Upsampler y Downsampler (Canal A y Canal B)
+ap_upA0_0.ap1_init(c_hb0); ap_upA0_1.ap1_init(c_hb2);
+ap_upA1_0.ap1_init(c_hb1); ap_upA1_1.ap1_init(c_hb3);
+ap_dnA0_0.ap1_init(c_hb0); ap_dnA0_1.ap1_init(c_hb2);
+ap_dnA1_0.ap1_init(c_hb1); ap_dnA1_1.ap1_init(c_hb3);
+ds_prevA = 0;
+
+ap_upB0_0.ap1_init(c_hb0); ap_upB0_1.ap1_init(c_hb2);
+ap_upB1_0.ap1_init(c_hb1); ap_upB1_1.ap1_init(c_hb3);
+ap_dnB0_0.ap1_init(c_hb0); ap_dnB0_1.ap1_init(c_hb2);
+ap_dnB1_0.ap1_init(c_hb1); ap_dnB1_1.ap1_init(c_hb3);
+ds_prevB = 0;
+
+// --- ENLACE DE CONTROLES SEGÚN MODO DE CANAL ---
+// En modo Stereo (0), Canal B hereda exactamente los parámetros de Canal A
+eff_focRespB  = (chMode == 0) ? focusRespA  : focusRespB;
+eff_focShapeB = (chMode == 0) ? focusShapeA : focusShapeB;
+eff_focGainB  = (chMode == 0) ? focusGainA  : focusGainB;
+eff_claRespB  = (chMode == 0) ? clarityRespA : clarityRespB;
+eff_claGainB  = (chMode == 0) ? clarityGainA : clarityGainB;
+
+// --- CONFIGURACIÓN MOTOR FOCUS (CANAL A) ---
+fc_focHpA = (focusRespA < 0.5) ? 800.0 : 3000.0;
+fc_focLpA = (focusRespA < 0.5) ? 7500.0 : 10500.0;
+focTightA = (focusShapeA < 0.5) ? 1 : 0;
+svf_focHpA.svf_init(fc_focHpA, 0.62, fs_proc);
+svf_focLpA.svf_init(fc_focLpA, 0.65, fs_proc);
+gFocusA = map_parallel_gain(focusGainA);
+
+// --- CONFIGURACIÓN MOTOR FOCUS (CANAL B) ---
+fc_focHpB = (eff_focRespB < 0.5) ? 800.0 : 3000.0;
+fc_focLpB = (eff_focRespB < 0.5) ? 7500.0 : 10500.0;
+focTightB = (eff_focShapeB < 0.5) ? 1 : 0;
+svf_focHpB.svf_init(fc_focHpB, 0.62, fs_proc);
+svf_focLpB.svf_init(fc_focLpB, 0.65, fs_proc);
+gFocusB = map_parallel_gain(eff_focGainB);
+
+// --- CONFIGURACIÓN MOTOR CLARITY (CANAL A) ---
+fc_claA = (clarityRespA < 0.5) ? 4500.0 :
+          (clarityRespA < 1.5) ? 8500.0 :
+          (clarityRespA < 2.5) ? 18500.0 : 36000.0;
+q_claA  = (clarityRespA > 2.5) ? 0.52 : 0.60;
+svf_claA.svf_init(fc_claA, q_claA, fs_proc);
+gClarityA = map_parallel_gain(clarityGainA);
+
+// --- CONFIGURACIÓN MOTOR CLARITY (CANAL B) ---
+fc_claB = (eff_claRespB < 0.5) ? 4500.0 :
+          (eff_claRespB < 1.5) ? 8500.0 :
+          (eff_claRespB < 2.5) ? 18500.0 : 36000.0;
+q_claB  = (eff_claRespB > 2.5) ? 0.52 : 0.60;
+svf_claB.svf_init(fc_claB, q_claB, fs_proc);
+gClarityB = map_parallel_gain(eff_claGainB);
+
+// --- GANANCIA DE SALIDA ---
+outLin = exp(outTrim * 0.11512925465);
+
+@sample
+// 1. Guarda contra NaN / Inf del sistema de audio Android
+!(abs(spl0) < 1e6) ? ( spl0 = 0; );
+!(abs(spl1) < 1e6) ? ( spl1 = 0; );
+
+// 2. Recepción y configuración de canales (Stereo / Dual Mono / Mid-Side)
+(chMode == 2) ? (
+  inA = 0.5 * (spl0 + spl1); // Mid -> Procesado por controles L/M (A)
+  inB = 0.5 * (spl0 - spl1); // Side -> Procesado por controles R/S (B)
+) : (
+  inA = spl0;
+  inB = spl1;
+);
+
+// 3. División en 3 rutas paralelas + Motores + Bus de Suma
+osActive ? (
+  // --- CANAL A (2x Sobremuestreado) ---
+  // Upsampler polifásico (1 muestra -> 2 submuestras a0, a1)
+  a0 = ap_upA0_0.ap1_proc(inA);
+  a0 = ap_upA0_1.ap1_proc(a0);
+  a1 = ap_upA1_0.ap1_proc(inA);
+  a1 = ap_upA1_1.ap1_proc(a1);
+
+  // Submuestra par (a0): Splitter -> [FF | Focus | Clarity] -> Suma
+  ffA0  = ffActive ? a0 : 0.0;
+  focA0 = (gFocusA > 0) ? (
+    tmpF = svf_focHpA.svf_hp(a0);
+    focTightA ? ( tmpF = svf_focLpA.svf_lp(tmpF); );
+    gFocusA * tmpF;
+  ) : 0.0;
+  claA0 = (gClarityA > 0) ? (gClarityA * svf_claA.svf_hp(a0)) : 0.0;
+  sumA0 = ffA0 + focA0 + claA0;
+
+  // Submuestra impar (a1): Splitter -> [FF | Focus | Clarity] -> Suma
+  ffA1  = ffActive ? a1 : 0.0;
+  focA1 = (gFocusA > 0) ? (
+    tmpF = svf_focHpA.svf_hp(a1);
+    focTightA ? ( tmpF = svf_focLpA.svf_lp(tmpF); );
+    gFocusA * tmpF;
+  ) : 0.0;
+  claA1 = (gClarityA > 0) ? (gClarityA * svf_claA.svf_hp(a1)) : 0.0;
+  sumA1 = ffA1 + focA1 + claA1;
+
+  // Downsampler polifásico Canal A
+  dA0 = ap_dnA0_0.ap1_proc(sumA0);
+  dA0 = ap_dnA0_1.ap1_proc(dA0);
+  dA1 = ap_dnA1_0.ap1_proc(ds_prevA);
+  dA1 = ap_dnA1_1.ap1_proc(dA1);
+  ds_prevA = sumA1;
+  outA = 0.5 * (dA0 + dA1);
+
+  // --- CANAL B (2x Sobremuestreado) ---
+  b0 = ap_upB0_0.ap1_proc(inB);
+  b0 = ap_upB0_1.ap1_proc(b0);
+  b1 = ap_upB1_0.ap1_proc(inB);
+  b1 = ap_upB1_1.ap1_proc(b1);
+
+  // Submuestra par (b0): Splitter -> [FF | Focus | Clarity] -> Suma
+  ffB0  = ffActive ? b0 : 0.0;
+  focB0 = (gFocusB > 0) ? (
+    tmpF = svf_focHpB.svf_hp(b0);
+    focTightB ? ( tmpF = svf_focLpB.svf_lp(tmpF); );
+    gFocusB * tmpF;
+  ) : 0.0;
+  claB0 = (gClarityB > 0) ? (gClarityB * svf_claB.svf_hp(b0)) : 0.0;
+  sumB0 = ffB0 + focB0 + claB0;
+
+  // Submuestra impar (b1): Splitter -> [FF | Focus | Clarity] -> Suma
+  ffB1  = ffActive ? b1 : 0.0;
+  focB1 = (gFocusB > 0) ? (
+    tmpF = svf_focHpB.svf_hp(b1);
+    focTightB ? ( tmpF = svf_focLpB.svf_lp(tmpF); );
+    gFocusB * tmpF;
+  ) : 0.0;
+  claB1 = (gClarityB > 0) ? (gClarityB * svf_claB.svf_hp(b1)) : 0.0;
+  sumB1 = ffB1 + focB1 + claB1;
+
+  // Downsampler polifásico Canal B
+  dB0 = ap_dnB0_0.ap1_proc(sumB0);
+  dB0 = ap_dnB0_1.ap1_proc(dB0);
+  dB1 = ap_dnB1_0.ap1_proc(ds_prevB);
+  dB1 = ap_dnB1_1.ap1_proc(dB1);
+  ds_prevB = sumB1;
+  outB = 0.5 * (dB0 + dB1);
+
+) : (
+  // --- MODO NATIVO 1x (Si OS=Off o srate >= 80kHz) ---
+  ffA  = ffActive ? inA : 0.0;
+  focA = (gFocusA > 0) ? (
+    tmpF = svf_focHpA.svf_hp(inA);
+    focTightA ? ( tmpF = svf_focLpA.svf_lp(tmpF); );
+    gFocusA * tmpF;
+  ) : 0.0;
+  claA = (gClarityA > 0) ? (gClarityA * svf_claA.svf_hp(inA)) : 0.0;
+  outA = ffA + focA + claA;
+
+  ffB  = ffActive ? inB : 0.0;
+  focB = (gFocusB > 0) ? (
+    tmpF = svf_focHpB.svf_hp(inB);
+    focTightB ? ( tmpF = svf_focLpB.svf_lp(tmpF); );
+    gFocusB * tmpF;
+  ) : 0.0;
+  claB = (gClarityB > 0) ? (gClarityB * svf_claB.svf_hp(inB)) : 0.0;
+  outB = ffB + focB + claB;
+);
+
+// 4. Trim de salida y decodificación final (L/R o M/S -> L/R)
+outA *= outLin;
+outB *= outLin;
+
+(chMode == 2) ? (
+  spl0 = outA + outB; // L = M + S
+  spl1 = outA - outB; // R = M - S
+) : (
+  spl0 = outA;
+  spl1 = outB;
+);
